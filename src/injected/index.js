@@ -28,8 +28,16 @@ function bytesToBase64(bytes) {
     return void 0;
   }
 }
+var nativeDateNow = Date.now.bind(Date);
+function nowTs() {
+  try {
+    return nativeDateNow();
+  } catch {
+    return +new Date();
+  }
+}
 function createId(prefix) {
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${nowTs()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 function safePreview(value, max = 180) {
   try {
@@ -232,7 +240,7 @@ var RingBuffer = class {
   }
   queue = [];
   push(item) {
-    this.queue.push({ ...item, ts: Date.now() });
+    this.queue.push({ ...item, ts: nowTs() });
     if (this.queue.length > this.maxLength) this.queue.shift();
   }
   findLast(predicate) {
@@ -274,7 +282,7 @@ function isSamplingBoostActive() {
     const flag = window.__AUTO_CRYPT_SAMPLING_BOOST__;
     if (!flag) return false;
     const expireTs = Number(window.__AUTO_CRYPT_SAMPLING_BOOST_EXPIRE_TS__ ?? 0);
-    if (expireTs && Date.now() > expireTs) {
+    if (expireTs && nowTs() > expireTs) {
       window.__AUTO_CRYPT_SAMPLING_BOOST__ = false;
       window.__AUTO_CRYPT_SAMPLING_BOOST_EXPIRE_TS__ = 0;
       return false;
@@ -301,18 +309,18 @@ function consumeRequestHintId() {
   const active = getActiveRequestHintId();
   if (active) return active;
   if (!pendingRequestHintId) return void 0;
-  if (Date.now() > pendingRequestHintExpireTs) {
+  if (nowTs() > pendingRequestHintExpireTs) {
     pendingRequestHintId = void 0;
     return void 0;
   }
   return pendingRequestHintId;
 }
 function beginRequestHint() {
-  if (pendingRequestHintId && Date.now() <= pendingRequestHintExpireTs) {
+  if (pendingRequestHintId && nowTs() <= pendingRequestHintExpireTs) {
     return pendingRequestHintId;
   }
   pendingRequestHintId = createId("reqhint");
-  pendingRequestHintExpireTs = Date.now() + 5e3;
+  pendingRequestHintExpireTs = nowTs() + 5e3;
   return pendingRequestHintId;
 }
 function clearRequestHintIfMatches(requestHintId) {
@@ -400,7 +408,7 @@ function createHookEvent(hook, phase, args, result, requestHintId) {
   return {
     id: createId("hook"),
     type: "hook.observed",
-    ts: Date.now(),
+    ts: nowTs(),
     scope,
     hook,
     phase,
@@ -496,7 +504,7 @@ function createRequestTrace(url, method, body, requestHintId, bodyKindOverride) 
         const queue = cryptoQ.getRaw();
         for (let i = queue.length - 1; i >= 0; i--) {
           const item = queue[i];
-          if (item.ts > Date.now() - 1e4 && bodyStr.includes(item.ciphertext)) {
+          if (item.ts > nowTs() - 1e4 && bodyStr.includes(item.ciphertext)) {
             if (!matchedEventIds.includes(item.eventId)) {
               matchedEventIds.push(item.eventId);
               item.ts = 0;
@@ -513,7 +521,7 @@ function createRequestTrace(url, method, body, requestHintId, bodyKindOverride) 
   return {
     id: createId("trace"),
     type: "request.observed",
-    ts: Date.now(),
+    ts: nowTs(),
     scope,
     url,
     method,
@@ -933,9 +941,9 @@ function watchWebpackJsonp(onCryptoCandidate) {
         }
       });
     }
-    const startTs = Date.now();
+    const startTs = nowTs();
     const timer = window.setInterval(() => {
-      if (Date.now() - startTs > 3e3) {
+      if (nowTs() - startTs > 3e3) {
         window.clearInterval(timer);
         return;
       }
@@ -961,7 +969,7 @@ function maybeCaptureWebpackRequire(__webpack_require__, onCryptoCandidate) {
     } catch {
     }
     if (typeof onCryptoCandidate === "function") {
-      const now = Date.now();
+      const now = nowTs();
       if (!LAST_CACHE_SCAN_TS || now - LAST_CACHE_SCAN_TS > 2e3) {
         LAST_CACHE_SCAN_TS = now;
         try {
@@ -1150,13 +1158,20 @@ function patchSendBeacon() {
 }
 function patchXhr() {
   const xhrProto = XMLHttpRequest.prototype;
+  const OPEN_OBSERVING_FLAG = "__AUTO_CRYPT_OBSERVING_OPEN__";
+  const SEND_OBSERVING_FLAG = "__AUTO_CRYPT_OBSERVING_SEND__";
   if (!xhrProto.__AUTO_CRYPT_OPEN_PATCHED__) {
     const originalOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function patchedOpen(method, url, async, username, password) {
-      try {
-        emit(observeXhrOpen(this, String(method), String(url)));
-      } catch (error) {
-        console.warn("[auto_crypt] xhr.open observe failed", error);
+      if (!this[OPEN_OBSERVING_FLAG]) {
+        try {
+          this[OPEN_OBSERVING_FLAG] = true;
+          emit(observeXhrOpen(this, String(method), String(url)));
+        } catch (error) {
+          console.warn("[auto_crypt] xhr.open observe failed", error);
+        } finally {
+          this[OPEN_OBSERVING_FLAG] = false;
+        }
       }
       return originalOpen.call(this, method, url, async ?? true, username ?? null, password ?? null);
     };
@@ -1165,10 +1180,15 @@ function patchXhr() {
   if (!xhrProto.__AUTO_CRYPT_SEND_PATCHED__) {
     const originalSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function patchedSend(body) {
-      try {
-        observeXhrSend(this, body).forEach(emit);
-      } catch (error) {
-        console.warn("[auto_crypt] xhr.send observe failed", error);
+      if (!this[SEND_OBSERVING_FLAG]) {
+        try {
+          this[SEND_OBSERVING_FLAG] = true;
+          observeXhrSend(this, body).forEach(emit);
+        } catch (error) {
+          console.warn("[auto_crypt] xhr.send observe failed", error);
+        } finally {
+          this[SEND_OBSERVING_FLAG] = false;
+        }
       }
       return originalSend.call(this, body);
     };
@@ -1628,7 +1648,7 @@ function patchCryptoJSInstance(CryptoJSLike, label = "CryptoJS") {
 }
 function patchCryptoJS() {
   const anyWin = window;
-  const startTs = Date.now();
+  const startTs = nowTs();
   const maxWaitMs = 12e3;
   function tryPatch() {
     const CryptoJS = anyWin.CryptoJS;
@@ -1640,7 +1660,7 @@ function patchCryptoJS() {
   } catch {
   }
   const timer = window.setInterval(() => {
-    if (Date.now() - startTs > maxWaitMs) {
+    if (nowTs() - startTs > maxWaitMs) {
       clearInterval(timer);
       return;
     }
@@ -1674,13 +1694,13 @@ function patchWebpackCryptoAuto() {
     } catch (e) {
       console.warn("[auto_crypt] webpack require capture/cache scan failed", e);
     }
-    const startTs = Date.now();
+    const startTs = nowTs();
     const intervalMs = 1e3;
     const maxTries = 10;
     let tries = 0;
     const timer = window.setInterval(() => {
       tries++;
-      if (patchedCount > 0 || tries >= maxTries || Date.now() - startTs > intervalMs * maxTries + 200) {
+      if (patchedCount > 0 || tries >= maxTries || nowTs() - startTs > intervalMs * maxTries + 200) {
         clearInterval(timer);
         return;
       }
